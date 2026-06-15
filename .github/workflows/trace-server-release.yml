@@ -1,0 +1,229 @@
+name: Trace Server Release
+
+on:
+  release:
+    types:
+      - published
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and upload Trace Server bundles
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+
+      - name: Set up Maven
+        uses: stCarolas/setup-maven@v5.1
+        with:
+          maven-version: 3.9.12
+
+      - name: Parse release tag
+        id: release-version
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+
+          normalized_tag="${TAG_NAME#v}"
+          if [[ ! "${normalized_tag}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-(dev[0-9]+|cmsis-dev[0-9]+))?$ ]]; then
+            echo "Unsupported release tag '${TAG_NAME}'." >&2
+            echo "Expected v?X.Y.Z, v?X.Y.Z-devN, or v?X.Y.Z-cmsis-devN." >&2
+            exit 1
+          fi
+
+          base_version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+          release_version="${normalized_tag}"
+          qualifier="${BASH_REMATCH[5]:-}"
+
+          {
+            echo "tag=${TAG_NAME}"
+            echo "release_version=${release_version}"
+            echo "base_version=${base_version}"
+            echo "qualifier=${qualifier}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Release tag: ${TAG_NAME}"
+          echo "Release version: ${release_version}"
+          echo "Base Maven/OSGi version: ${base_version}"
+          if [[ -n "${qualifier}" ]]; then
+            echo "Forced Tycho qualifier: ${qualifier}"
+          else
+            echo "Forced Tycho qualifier: <none>"
+          fi
+
+      - name: Validate project versions
+        shell: bash
+        env:
+          BASE_VERSION: ${{ steps.release-version.outputs.base_version }}
+        run: |
+          set -euo pipefail
+
+          maven_version="$(mvn -N -q -DforceStdout help:evaluate -Dexpression=project.version)"
+          if [[ "${maven_version}" != "${BASE_VERSION}" && "${maven_version}" != "${BASE_VERSION}-SNAPSHOT" ]]; then
+            echo "Root Maven version '${maven_version}' does not match release base version '${BASE_VERSION}'." >&2
+            exit 1
+          fi
+
+          product_file="trace-server/org.eclipse.tracecompass.incubator.trace.server.product/traceserver.product"
+          expected_product_version="version=\"${BASE_VERSION}.qualifier\""
+          if ! grep -Fq "${expected_product_version}" "${product_file}"; then
+            echo "Trace Server product version does not match '${expected_product_version}'." >&2
+            echo "Current product declaration:" >&2
+            grep -n "<product " "${product_file}" >&2
+            exit 1
+          fi
+
+          echo "Version validation passed."
+
+      - name: Build Trace Server products
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.release-version.outputs.release_version }}
+          FORCE_CONTEXT_QUALIFIER: ${{ steps.release-version.outputs.qualifier }}
+        run: |
+          set -euo pipefail
+
+          maven_args=(
+            -B
+            clean
+            install
+            -DskipTests
+            "-DarchiveFileName=trace-compass-server-${RELEASE_VERSION}"
+          )
+
+          if [[ -n "${FORCE_CONTEXT_QUALIFIER}" ]]; then
+            maven_args+=("-DforceContextQualifier=${FORCE_CONTEXT_QUALIFIER}")
+          fi
+
+          mvn "${maven_args[@]}"
+
+      - name: Validate release bundles
+        id: release-assets
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.release-version.outputs.release_version }}
+        run: |
+          set -euo pipefail
+
+          product_dir="trace-server/org.eclipse.tracecompass.incubator.trace.server.product/target/products"
+          product_tree="${product_dir}/traceserver"
+
+          expected_archives=(
+            "trace-compass-server-${RELEASE_VERSION}-linux.gtk.x86_64.tar.gz"
+            "trace-compass-server-${RELEASE_VERSION}-linux.gtk.aarch64.tar.gz"
+            "trace-compass-server-${RELEASE_VERSION}-macosx.cocoa.x86_64.tar.gz"
+            "trace-compass-server-${RELEASE_VERSION}-macosx.cocoa.aarch64.tar.gz"
+            "trace-compass-server-${RELEASE_VERSION}-win32.win32.x86_64.zip"
+            "trace-compass-server-${RELEASE_VERSION}-win32.win32.aarch64.zip"
+          )
+
+          expected_products=(
+            "linux/gtk/x86_64"
+            "linux/gtk/aarch64"
+            "macosx/cocoa/x86_64"
+            "macosx/cocoa/aarch64"
+            "win32/win32/x86_64"
+            "win32/win32/aarch64"
+          )
+
+          mapfile -t actual_archives < <(find "${product_dir}" -maxdepth 1 -type f \( -name '*.zip' -o -name '*.tar.gz' \) | sort)
+          if [[ "${#actual_archives[@]}" -ne 6 ]]; then
+            echo "Expected exactly 6 release archives, found ${#actual_archives[@]}." >&2
+            printf 'Found archive: %s\n' "${actual_archives[@]}" >&2
+            exit 1
+          fi
+
+          asset_paths=()
+          for archive in "${expected_archives[@]}"; do
+            archive_path="${product_dir}/${archive}"
+            if [[ ! -f "${archive_path}" ]]; then
+              echo "Missing expected archive '${archive_path}'." >&2
+              exit 1
+            fi
+            asset_paths+=("${archive_path}")
+          done
+
+          for product in "${expected_products[@]}"; do
+            product_path="${product_tree}/${product}"
+            if [[ ! -d "${product_path}" ]]; then
+              echo "Missing materialized product directory '${product_path}'." >&2
+              exit 1
+            fi
+
+            IFS=/ read -r os _ws arch <<< "${product}"
+            case "${os}" in
+              linux)
+                jre_os="linux"
+                expected_vm_suffix="jre/bin/java"
+                ;;
+              macosx)
+                jre_os="macosx"
+                expected_vm_suffix="jre/lib/libjli.dylib"
+                ;;
+              win32)
+                jre_os="win32"
+                expected_vm_suffix="jre/bin"
+                ;;
+              *)
+                echo "Unexpected OS '${os}' in product '${product}'." >&2
+                exit 1
+                ;;
+            esac
+
+            mapfile -t jres < <(find "${product_path}" -path "*/plugins/org.eclipse.justj.openjdk.hotspot.jre.minimal.stripped.${jre_os}.${arch}_*/jre" -type d | sort)
+            if [[ "${#jres[@]}" -ne 1 ]]; then
+              echo "Expected one bundled JustJ JRE for '${product}', found ${#jres[@]}." >&2
+              printf 'Found JRE: %s\n' "${jres[@]}" >&2
+              exit 1
+            fi
+
+            ini="$(find "${product_path}" -name tracecompass-server.ini -print -quit)"
+            if [[ -z "${ini}" || ! -f "${ini}" ]]; then
+              echo "Missing tracecompass-server.ini for '${product}'." >&2
+              exit 1
+            fi
+
+            vm_entry="$(awk '/^-vm$/{getline; print; found=1; exit} END{if (!found) exit 1}' "${ini}")"
+            if [[ "${vm_entry}" != *"org.eclipse.justj.openjdk.hotspot.jre.minimal.stripped.${jre_os}.${arch}_"* || "${vm_entry}" != *"${expected_vm_suffix}" ]]; then
+              echo "The -vm entry in '${ini}' does not point to the bundled ${jre_os}.${arch} JustJ JRE." >&2
+              echo "Found -vm entry: ${vm_entry}" >&2
+              exit 1
+            fi
+          done
+
+          {
+            echo "paths<<EOF"
+            printf '%s\n' "${asset_paths[@]}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Release bundle validation passed."
+
+      - name: Upload release bundles
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.release-version.outputs.tag }}
+          ASSET_PATHS: ${{ steps.release-assets.outputs.paths }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t assets < <(printf '%s\n' "${ASSET_PATHS}" | sed '/^$/d')
+          gh release upload "${TAG_NAME}" "${assets[@]}" --clobber
